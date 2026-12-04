@@ -171,6 +171,17 @@ ensure_cf_creds() {
     fi
 }
 
+# Вызывается первым в пунктах, которые меняют A-записи: без рабочего токена
+# нет смысла задавать вопросы и что-то ставить
+require_cf_auth() {
+    if ! command -v jq >/dev/null || ! command -v curl >/dev/null; then
+        log_info "Установка jq и curl для Cloudflare API..."
+        apt update -q
+        apt install -y -q jq curl
+    fi
+    ensure_cf_creds
+}
+
 # ─── DNS: A-запись на текущий VPS ─────────────────────────────────────────────
 update_dns() {
     local candidate="$DOMAIN" zone_id="" records id
@@ -288,9 +299,11 @@ selfsteal_serves_our_cert() {
 }
 
 # Код HTTP-ответа сайта selfsteal на $1 (host:port) для имени $2
+# Всегда код возврата 0: без ответа curl печатает 000 и выходит с ошибкой, а в
+# ref=$(...) под set -e это молча оборвало бы скрипт (например, пока Caddy перезапускается)
 selfsteal_http_code() {
     curl -sk -o /dev/null -w '%{http_code}' --max-time 8 \
-        --resolve "${2}:${1##*:}:${1%:*}" "https://${2}:${1##*:}/" 2>/dev/null
+        --resolve "${2}:${1##*:}:${1%:*}" "https://${2}:${1##*:}/" 2>/dev/null || true
 }
 
 # Имя обслуживает сайт: наш сертификат и тот же ответ, что у основного домена ($3).
@@ -354,7 +367,7 @@ add_selfsteal_caddy_names() {
 check_selfsteal_names() {
     local port addr ref n i missing=()
 
-    port=$(sed -n 's/^SELF_STEAL_PORT=//p' "${SELFSTEAL_CADDY_DIR}/.env" 2>/dev/null)
+    port=$(sed -n 's/^SELF_STEAL_PORT=//p' "${SELFSTEAL_CADDY_DIR}/.env" 2>/dev/null || true)
     addr="127.0.0.1:${port:-$SELFSTEAL_DEFAULT_PORT}"
 
     ref=$(selfsteal_http_code "$addr" "$DOMAIN")
@@ -549,6 +562,19 @@ ufw_allow_ssh() {
     done
 }
 
+# Удаляет все разрешающие правила ufw для TCP-порта (вида "PORT" и "PORT/tcp", v4 и v6),
+# с конца списка, чтобы номера правил не съезжали
+ufw_delete_port_rules() {
+    local port=$1 num
+
+    ufw status numbered 2>/dev/null \
+        | sed -nE "s/^\[ *([0-9]+)\] ${port}(\/tcp)?( \(v6\))? .*/\1/p" \
+        | sort -rn | while read -r num; do
+            log_info "UFW: удаляю старое правило #${num} для порта ${port}"
+            ufw --force delete "$num" >/dev/null
+        done
+}
+
 setup_firewall() {
     local port panel_ip url tg_args=() i
 
@@ -572,8 +598,14 @@ setup_firewall() {
 
     # Порт ноды нужен панели; без него после включения ufw нода станет offline
     read -rp "IP панели для доступа к порту ${NODE_PORT} (пусто — открыть для всех): " panel_ip
+    [[ -z "$panel_ip" || "$panel_ip" =~ ^[0-9a-fA-F.:/]+$ ]] || log_error "Некорректный IP: $panel_ip"
+
+    # При повторном запуске (другой IP панели или «для всех») старые правила порта ноды
+    # остались бы рядом с новым — удаляем все, затем добавляем одно актуальное.
+    # Уже установленные соединения панели не рвутся: их пропускает conntrack
+    ufw_delete_port_rules "$NODE_PORT"
+
     if [[ -n "$panel_ip" ]]; then
-        [[ "$panel_ip" =~ ^[0-9a-fA-F.:/]+$ ]] || log_error "Некорректный IP: $panel_ip"
         log_info "UFW: открываю ${NODE_PORT}/tcp только для $panel_ip"
         ufw allow from "$panel_ip" to any port "$NODE_PORT" proto tcp comment 'remnanode' >/dev/null
     else
@@ -1052,10 +1084,8 @@ tmp=$(mktemp "${CASCADE_STREAM_CONF}.XXXX")
             # ушли бы на разные ноды. Обычный hash выбирает по номеру в списке — списки IP
             # для всех портов домена одинаковые и в одном порядке (sort -u -V)
             echo "        hash \$remote_addr;"
-            # Мягкое исключение: нода выпадает из пула только после 5 неудач за 5 с и всего на 5 с —
-            # единичные сбои пути (ТСПУ, потери) не перекидывают клиентов на другие ноды
             for ip in $(tr ' ' '\n' <<< "${cur[$d]}" | sort -u -V); do
-                echo "        server ${ip}:${port} max_fails=5 fail_timeout=5s;"
+                echo "        server ${ip}:${port} max_fails=2 fail_timeout=15s;"
             done
             echo "    }"
         done
@@ -1350,6 +1380,7 @@ resolve_cascade_exits() {
 setup_cascade() {
     local conf_backup="" main_backup port
 
+    require_cf_auth
     read_cascade_exits
     check_cascade_ports
 
@@ -1363,11 +1394,6 @@ setup_cascade() {
     ensure_server_ip
     resolve_cascade_exits
 
-    if ! command -v jq >/dev/null; then
-        apt update -q
-        apt install -y -q jq curl
-    fi
-    ensure_cf_creds
     DOMAIN="$CASCADE_ENTRY"
     update_dns
     echo "$CASCADE_ENTRY" > "$CASCADE_ENTRY_FILE"
@@ -1450,13 +1476,15 @@ setup_cascade() {
 # ─── Сценарии ─────────────────────────────────────────────────────────────────
 run_issue() {
     local input
+
+    install_deps
+    require_cf_auth
+
     echo "Домены через запятую: первый — основной (его A-запись укажет на этот сервер),"
     echo "остальные — дополнительные имена сертификата (их DNS-записи не меняются)"
     read -rp "Домены (например sni.example.com или sni-1.example.com,sni.example.com): " input
     parse_domains "$input"
 
-    install_deps
-    ensure_cf_creds
     ensure_server_ip
 
     # Только основной домен: у дополнительных может быть пул A-записей, одна запись его сломает
@@ -1490,6 +1518,18 @@ run_auth() {
 }
 
 # ─── Меню ─────────────────────────────────────────────────────────────────────
+# Пункт выполняется в подсистеме: log_error (exit 1) или упавшая команда под set -e
+# завершают только его, а не весь скрипт. set -e внутри включается заново: в
+# конструкциях ( ... ) || ... bash бы его игнорировал
+run_menu_action() {
+    local rc
+    set +e
+    ( set -e; "$@" )
+    rc=$?
+    set -e
+    (( rc == 0 )) || log_warn "Пункт завершился с ошибкой (код $rc), возврат в меню"
+}
+
 while true; do
     echo
     echo "1) Установить remnanode (Docker + docker-compose.yml + запуск)"
@@ -1506,15 +1546,15 @@ while true; do
     read -rp "Выберите действие [0-9]: " choice
 
     case "$choice" in
-        1) install_remnanode ;;
-        2) run_issue ;;
-        3) setup_logrotate ;;
-        4) setup_geo_files ;;
-        5) setup_firewall ;;
-        6) cleanup_disk ;;
-        7) setup_bbr ;;
-        8) setup_cascade ;;
-        9) run_auth ;;
+        1) run_menu_action install_remnanode ;;
+        2) run_menu_action run_issue ;;
+        3) run_menu_action setup_logrotate ;;
+        4) run_menu_action setup_geo_files ;;
+        5) run_menu_action setup_firewall ;;
+        6) run_menu_action cleanup_disk ;;
+        7) run_menu_action setup_bbr ;;
+        8) run_menu_action setup_cascade ;;
+        9) run_menu_action run_auth ;;
         0) exit 0 ;;
         *) log_warn "Неверный выбор" ;;
     esac
