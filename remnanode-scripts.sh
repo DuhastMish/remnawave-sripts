@@ -65,6 +65,17 @@ CASCADE_LISTEN_BACKLOG=4096
 # UDP-пересылка Hysteria2 по умолчанию: UDP 443 до входа режется, поэтому отдельный порт
 CASCADE_UDP_DEFAULT_PORT=4443
 CASCADE_UDP_DEFAULT_DOMAIN="sub.example.com"
+# Заглушка на неизвестный SNI: локальный HTTPS-сервер nginx с сертификатом домена входа
+# и сайтом из шаблона. Сканер видит обычный сайт вместо оборванного соединения
+CASCADE_FALLBACK_CONF="/etc/nginx/conf.d/cascade-fallback.conf"
+CASCADE_FALLBACK_ADDR="127.0.0.1:10443"
+# Сайт-заглушка: шаблоны selfsteal, случайный из списка; при неудаче скачивания — другой
+CASCADE_SITE_DIR="/var/www/cascade-site"
+CASCADE_SITE_TEMPLATE_FILE="/etc/nginx/cascade-site.template"
+CASCADE_TEMPLATES_REPO="DigneZzZ/remnawave-scripts"
+CASCADE_TEMPLATES=(10gag convertit converter downloader filecloud games-site modmanager speedtest YouTube 503-1 503-2)
+CASCADE_TEMPLATE_ATTEMPTS=3
+CASCADE_FALLBACK_RESET="127.0.0.1:9"      # без заглушки: никто не слушает, соединение сбрасывается
 NGINX_ERROR_LOG="/var/log/nginx/error.log"
 # Отдельная папка: /var/log/nginx/*.log уже ротирует пакет nginx, второй конфиг дал бы duplicate log entry
 CASCADE_LOG_DIR="/var/log/cascade"
@@ -998,6 +1009,8 @@ CASCADE_STATE_FILE="${CASCADE_STATE_FILE}"
 # UDP-порты (Hysteria2) → upstream домена на порт 443: "порт:домен[,порт:домен]"; пусто — UDP выключен.
 # Пункт 8 это значение не перезаписывает
 CASCADE_UDP_MAP="${CASCADE_UDP_MAP:-}"
+# Куда уходит неизвестный SNI: заглушка или ${CASCADE_FALLBACK_RESET} (сброс соединения)
+CASCADE_FALLBACK="${CASCADE_FALLBACK:-$CASCADE_FALLBACK_RESET}"
 EOF
 
     # Скрипт перезаписывается при каждом запуске пункта 8 (переход на новую версию);
@@ -1094,7 +1107,7 @@ tmp=$(mktemp "${CASCADE_STREAM_CONF}.XXXX")
         for d in $(cat "$CASCADE_EXITS_FILE"); do
             [[ -n "${cur[$d]:-}" ]] && echo "        ${d} $(upstream_name "$d" "$port");"
         done
-        echo "        default 127.0.0.1:9;    # неизвестный SNI: соединение сбрасывается"
+        echo "        default ${CASCADE_FALLBACK:-127.0.0.1:9};    # неизвестный SNI: заглушка или сброс"
         echo "    }"
         echo
         echo "    server {"
@@ -1312,6 +1325,226 @@ check_cascade_exits() {
     done
 }
 
+# ─── Каскад: сайт-заглушка для неизвестного SNI ───────────────────────────────
+# Шаблоны те же, что ставит selfsteal (пункт 2): ${CASCADE_TEMPLATES_REPO}/sni-templates/<шаблон>.
+# Список файлов шаблона берётся из дерева репозитория (GitHub API), файлы — с raw.githubusercontent.com.
+# Шаблон считается скачанным, только если пришли все его файлы и есть index.html
+download_site_template() {
+    local folder="$1" dest="$2" files f rel n=0
+
+    files=$(curl -fsS --max-time 20 "https://api.github.com/repos/${CASCADE_TEMPLATES_REPO}/git/trees/main?recursive=1" 2>/dev/null \
+        | jq -r --arg p "sni-templates/${folder}/" '.tree[]? | select(.type == "blob" and (.path | startswith($p))) | .path' 2>/dev/null)
+    if [[ -z "$files" ]]; then
+        log_warn "Не удалось получить список файлов шаблона $folder (GitHub API недоступен или шаблона нет)"
+        return 1
+    fi
+    if ! grep -qx "sni-templates/${folder}/index.html" <<< "$files"; then
+        log_warn "В шаблоне $folder нет index.html"
+        return 1
+    fi
+
+    while IFS= read -r f; do
+        rel="${f#sni-templates/${folder}/}"
+        mkdir -p "${dest}/$(dirname "$rel")"
+        if ! curl -fsS --max-time 30 --retry 2 \
+            "https://raw.githubusercontent.com/${CASCADE_TEMPLATES_REPO}/main/${f// /%20}" -o "${dest}/${rel}" 2>/dev/null; then
+            log_warn "Шаблон $folder: не скачался файл $rel"
+            return 1
+        fi
+        n=$(( n + 1 ))
+    done <<< "$files"
+    log_info "Шаблон $folder: скачано файлов: $n"
+}
+
+# Делает копию шаблона уникальной, как selfsteal (randomize_template): иначе сайт совпадает
+# с публичным репозиторием по хешам и заголовку, и сканер узнаёт в нём заглушку.
+# Название, описание, оттенок, фавикон и «шум» в файлах — свои на каждую установку;
+# убираются README/лицензии/.map, Google Fonts и обращение к api.ipify.org
+randomize_site() {
+    local dir="$1" f brand short title desc deg sat cssv hue
+    local adjs=(Swift Bright Lumen Nimbus Vivid Prime Atlas Pulse Nova Quartz Onyx Vertex Cobalt Ember Drift Solace Zephyr Apex Halcyon Meridian Aero Cedar Indigo Mistral)
+    local nouns=(Cloud Vault Hub Forge Works Studio Labs Stream Desk Space Grid Port Wave Loop Stack Nest Spark Core Pixel Harbor Bay Field Crest Point)
+    local descs=("Fast, simple and secure." "Your files, anywhere you go." "Built for speed and privacy." "Reliable service, every day." "Modern tools that just work." "Simple. Fast. Yours.")
+    local suffixes=(Home Dashboard Portal Online Service Cloud Center Access)
+    local tools=(Files Media Tools Hub Suite)
+
+    find "$dir" -type f \( -iname '*.md' -o -iname '*.markdown' -o -iname 'LICENSE' -o -iname 'LICENSE.*' \
+        -o -iname '*.map' -o -iname '.gitignore' -o -iname '.gitattributes' \) -delete
+
+    brand="${adjs[RANDOM % ${#adjs[@]}]} ${nouns[RANDOM % ${#nouns[@]}]}"
+    short="${brand%% *}"
+    case $(( RANDOM % 3 )) in
+        0) title="$brand" ;;
+        1) title="$brand — ${suffixes[RANDOM % ${#suffixes[@]}]}" ;;
+        *) title="$short · ${tools[RANDOM % ${#tools[@]}]}" ;;
+    esac
+    desc="${descs[RANDOM % ${#descs[@]}]}"
+    deg=$(( RANDOM % 300 + 30 ))
+    sat=$(( RANDOM % 30 + 90 ))
+    cssv=$(openssl rand -hex 3)
+
+    while IFS= read -r -d '' f; do
+        sed -i -E \
+            -e "s#<title>[^<]*</title>#<title>${title}</title>#" \
+            -e "s#MyWebSite#${brand}#g; s#MySite#${short}#g" \
+            -e "s#(name=[\"']description[\"'][^>]*content=)[\"'][^\"']*[\"']#\1\"${desc}\"#Ig" \
+            -e "/fonts\.(googleapis|gstatic)\.com/d" \
+            -e "s#https?://api\.ipify\.org[^\"')]*#/_s/ip#g" \
+            -e "s#/vite\.svg#/favicon.svg#g" \
+            -e "s#((href|src)=\"[^\"]*\.(css|js))(\?[^\"]*)?\"#\1?v=${cssv}\"#g" \
+            -e "s#</head>#<style>html{filter:hue-rotate(${deg}deg) saturate(${sat}%)}img,picture,video,svg,canvas{filter:hue-rotate(-${deg}deg)}</style><!-- $(openssl rand -hex 6) --></head>#I" \
+            "$f"
+    done < <(find "$dir" -type f -iname '*.html' -print0)
+
+    while IFS= read -r -d '' f; do
+        sed -i -E "s#https?://api\.ipify\.org[^\"')]*#/_s/ip#g" "$f"
+        printf '\n/* %s */\n' "$(openssl rand -hex 6)" >> "$f"
+    done < <(find "$dir" -type f \( -iname '*.css' -o -iname '*.js' \) -print0)
+
+    while IFS= read -r -d '' f; do
+        sed -i "s#MyWebSite#${brand}#g; s#MySite#${short}#g" "$f"
+    done < <(find "$dir" -type f \( -iname '*.webmanifest' -o -iname 'manifest.json' \) -print0)
+
+    hue=$(( RANDOM % 360 ))
+    cat > "${dir}/favicon.svg" << SVG
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="hsl(${hue},68%,50%)"/><circle cx="32" cy="32" r="13" fill="hsl($(( (hue + 45) % 360 )),72%,90%)"/></svg>
+SVG
+    log_info "Сайт-заглушка: «${brand}», оттенок +${deg}°"
+}
+
+# Готовит сайт-заглушку до любых изменений на сервере. Уже установленный сайт сохраняется:
+# настоящий сайт не меняется от запуска к запуску. Шаблон выбирается случайно; если он не
+# скачался — берётся другой, после CASCADE_TEMPLATE_ATTEMPTS неудач пункт останавливается
+prepare_cascade_site() {
+    local pool=("${CASCADE_TEMPLATES[@]}") i idx folder tmp answer
+
+    CASCADE_SITE_NEW=""
+    if [[ -f "${CASCADE_SITE_DIR}/index.html" ]]; then
+        read -rp "Сайт-заглушка уже установлен ($(cat "$CASCADE_SITE_TEMPLATE_FILE" 2>/dev/null || echo 'шаблон неизвестен')). Скачать другой шаблон? [y/N]: " answer
+        [[ "$answer" == [Yy]* ]] || return 0
+    fi
+
+    for (( i = 1; i <= CASCADE_TEMPLATE_ATTEMPTS && ${#pool[@]} > 0; i++ )); do
+        idx=$(( RANDOM % ${#pool[@]} ))
+        folder="${pool[$idx]}"
+        pool=("${pool[@]:0:idx}" "${pool[@]:idx+1}")
+
+        log_info "Шаблон сайта-заглушки: $folder (попытка $i из $CASCADE_TEMPLATE_ATTEMPTS)"
+        tmp=$(mktemp -d /tmp/cascade-site.XXXX)
+        if download_site_template "$folder" "$tmp"; then
+            randomize_site "$tmp"
+            CASCADE_SITE_NEW="$tmp"
+            CASCADE_SITE_TEMPLATE="$folder"
+            return 0
+        fi
+        rm -rf "$tmp"
+    done
+    log_error "Не удалось скачать шаблон сайта-заглушки за ${CASCADE_TEMPLATE_ATTEMPTS} попытки — пункт остановлен, вход каскада не изменён"
+}
+
+# Ставит скачанный сайт на место прежнего
+install_cascade_site() {
+    [[ -n "${CASCADE_SITE_NEW:-}" ]] || return 0
+    rm -rf "$CASCADE_SITE_DIR"
+    mkdir -p "${CASCADE_SITE_DIR%/*}"
+    mv "$CASCADE_SITE_NEW" "$CASCADE_SITE_DIR"
+    find "$CASCADE_SITE_DIR" -type d -exec chmod 755 {} +
+    find "$CASCADE_SITE_DIR" -type f -exec chmod 644 {} +
+    echo "$CASCADE_SITE_TEMPLATE" > "$CASCADE_SITE_TEMPLATE_FILE"
+    CASCADE_SITE_NEW=""
+    log_info "Сайт-заглушка ($CASCADE_SITE_TEMPLATE) установлен в $CASCADE_SITE_DIR"
+}
+
+# Заглушка для неизвестного SNI: сертификат LE на домен входа (DNS-01 через Cloudflare)
+# и локальный HTTPS-сервер с сайтом-заглушкой. Если сертификата нет или адрес заглушки
+# занят, остаётся прежнее поведение — сброс соединения
+setup_cascade_fallback() {
+    local live="/etc/letsencrypt/live/${CASCADE_ENTRY}" users
+
+    CASCADE_FALLBACK="$CASCADE_FALLBACK_RESET"
+    if ! grep -Eq "^[[:space:]]*include[[:space:]]+${CASCADE_FALLBACK_CONF%/*}/\*\.conf;" "$NGINX_CONF"; then
+        log_warn "$NGINX_CONF не подключает ${CASCADE_FALLBACK_CONF%/*}/*.conf — заглушку не ставлю, неизвестный SNI будет сбрасываться"
+        rm -f "$CASCADE_FALLBACK_CONF"
+        return 0
+    fi
+    users=$(ss -Hltnp "sport = :${CASCADE_FALLBACK_ADDR##*:}" 2>/dev/null | grep -o 'users:(("[^"]*"' | cut -d'"' -f2 | sort -u | tr '\n' ' ')
+    if [[ -n "$users" && "$users" != "nginx " ]]; then
+        log_warn "Адрес заглушки ${CASCADE_FALLBACK_ADDR} занят (${users% }) — неизвестный SNI будет сбрасываться"
+        rm -f "$CASCADE_FALLBACK_CONF"
+        return 0
+    fi
+
+    log_info "Сертификат заглушки для $CASCADE_ENTRY..."
+    # --deploy-hook сохраняется в настройках продления: nginx подхватит новый сертификат сам
+    certbot certonly \
+        --dns-cloudflare \
+        --dns-cloudflare-credentials "$CF_CREDS_FILE" \
+        --dns-cloudflare-propagation-seconds 30 \
+        --cert-name "$CASCADE_ENTRY" \
+        -d "$CASCADE_ENTRY" \
+        --keep-until-expiring \
+        --agree-tos \
+        -m "$LE_EMAIL" \
+        --non-interactive \
+        --deploy-hook "systemctl reload nginx" \
+        || log_warn "certbot не выпустил сертификат для $CASCADE_ENTRY"
+
+    if [[ ! -f "${live}/fullchain.pem" || ! -f "${live}/privkey.pem" ]]; then
+        log_warn "Сертификата для $CASCADE_ENTRY нет — неизвестный SNI будет сбрасываться"
+        rm -f "$CASCADE_FALLBACK_CONF"
+        return 0
+    fi
+
+    install_cascade_site
+
+    log_info "Запись $CASCADE_FALLBACK_CONF (неизвестный SNI → сайт-заглушка)..."
+    cat > "$CASCADE_FALLBACK_CONF" << EOF
+# Сгенерировано remnanode-scripts.sh (пункт 8): сайт-заглушка для неизвестного SNI на входе каскада.
+# Сюда приходит всё, что не совпало с доменами выходов (stream map → default)
+server {
+    listen ${CASCADE_FALLBACK_ADDR} ssl default_server;
+    server_name _;
+
+    ssl_certificate     ${live}/fullchain.pem;
+    ssl_certificate_key ${live}/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_cache shared:cascade_fallback:1m;
+
+    server_tokens off;
+    # Адрес клиента здесь всегда 127.0.0.1 (соединение проксирует stream); его IP и SNI — в ${CASCADE_LOG}
+    access_log ${CASCADE_LOG_DIR}/fallback.log;
+
+    root ${CASCADE_SITE_DIR};
+    index index.html;
+    gzip on;
+    gzip_types text/css application/javascript application/json image/svg+xml;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+
+    # Шаблоны — одностраничные приложения: неизвестный путь отдаёт index.html, как в selfsteal
+    location / {
+        try_files \$uri \$uri/ /index.html;
+    }
+}
+EOF
+    chmod 644 "$CASCADE_FALLBACK_CONF"
+    CASCADE_FALLBACK="$CASCADE_FALLBACK_ADDR"
+}
+
+# Что видит сканер с неизвестным SNI
+check_cascade_fallback() {
+    local port="${CASCADE_PORTS[0]}" subject code
+    [[ "$CASCADE_FALLBACK" == "$CASCADE_FALLBACK_ADDR" ]] || return 0
+    subject=$(tls_subject "127.0.0.1:${port}" "scanner.invalid")
+    code=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 8 \
+        --resolve "scanner.invalid:${port}:127.0.0.1" "https://scanner.invalid:${port}/" 2>/dev/null || true)
+    if [[ -n "$subject" && "$code" == 200 ]]; then
+        log_info "Неизвестный SNI: сайт-заглушка, HTTP ${code} ($subject)"
+    else
+        log_warn "Сайт-заглушка не ответил как ожидалось (сертификат: ${subject:-нет}, HTTP ${code:-нет})"
+    fi
+}
+
 # Лог каскада ротирует nginx через reopen (без copytruncate: буфер nginx не теряет строки)
 setup_cascade_logrotate() {
     local nginx_bin
@@ -1378,11 +1611,13 @@ resolve_cascade_exits() {
 }
 
 setup_cascade() {
-    local conf_backup="" main_backup port
+    local conf_backup="" fallback_backup="" main_backup port
 
+    install_deps
     require_cf_auth
     read_cascade_exits
     check_cascade_ports
+    prepare_cascade_site
 
     if ! command -v nginx >/dev/null || ! dpkg -s libnginx-mod-stream >/dev/null 2>&1 || ! command -v dig >/dev/null; then
         log_info "Установка nginx, модуля stream и dig..."
@@ -1404,9 +1639,14 @@ setup_cascade() {
         conf_backup=$(mktemp "${CASCADE_STREAM_CONF}.bak.$(date +%Y%m%d%H%M%S).XXXX")
         cp -p "$CASCADE_STREAM_CONF" "$conf_backup"
     fi
+    if [[ -f "$CASCADE_FALLBACK_CONF" ]]; then
+        fallback_backup=$(mktemp "/tmp/cascade-fallback.conf.bak.$(date +%Y%m%d%H%M%S).XXXX")
+        cp -p "$CASCADE_FALLBACK_CONF" "$fallback_backup"
+    fi
 
     mkdir -p "$CASCADE_LOG_DIR"
     cascade_compute_limits
+    setup_cascade_fallback
     printf '%s\n' "${CASCADE_EXITS[@]}" > "$CASCADE_EXITS_FILE"
     install_cascade_refresh
     log_info "Запись $CASCADE_STREAM_CONF..."
@@ -1416,9 +1656,10 @@ setup_cascade() {
     if ! nginx -t; then
         mv "$main_backup" "$NGINX_CONF"
         if [[ -n "$conf_backup" ]]; then mv "$conf_backup" "$CASCADE_STREAM_CONF"; else rm -f "$CASCADE_STREAM_CONF"; fi
+        if [[ -n "$fallback_backup" ]]; then mv "$fallback_backup" "$CASCADE_FALLBACK_CONF"; else rm -f "$CASCADE_FALLBACK_CONF"; fi
         log_error "Конфигурация nginx невалидна, изменения откачены"
     fi
-    rm -f "$main_backup" "$conf_backup"
+    rm -f "$main_backup" "$conf_backup" "$fallback_backup"
 
     systemctl enable nginx >/dev/null 2>&1 || true
     systemctl reload-or-restart nginx
@@ -1444,6 +1685,7 @@ setup_cascade() {
     setup_cascade_sysctl
 
     check_cascade_exits
+    check_cascade_fallback
     check_cascade_capacity
 
     echo
@@ -1454,6 +1696,11 @@ setup_cascade() {
     echo -e "  Порты:     ${YELLOW}${CASCADE_PORTS[*]}${NC}"
     [[ -n "${CASCADE_UDP_MAP:-}" ]] && echo -e "  UDP:       ${YELLOW}${CASCADE_UDP_MAP}${NC} (порт:выход, upstream на 443)"
     echo -e "  Выходы:    ${YELLOW}${CASCADE_EXITS[*]}${NC}"
+    if [[ "$CASCADE_FALLBACK" == "$CASCADE_FALLBACK_ADDR" ]]; then
+        echo -e "  Чужой SNI: ${YELLOW}сайт-заглушка ($(cat "$CASCADE_SITE_TEMPLATE_FILE" 2>/dev/null)) с сертификатом ${CASCADE_ENTRY}${NC}"
+    else
+        echo -e "  Чужой SNI: ${YELLOW}сброс соединения${NC}"
+    fi
     echo -e "  Журнал:    ${YELLOW}tail -f ${CASCADE_LOG}${NC}"
     echo -e "  IP выходов: ${YELLOW}обновляются раз в минуту, журнал: journalctl -u ${CASCADE_REFRESH_UNIT}${NC}"
     echo -e "  Хостов в панели: ${YELLOW}$(( ${#CASCADE_EXITS[@]} * ${#CASCADE_PORTS[@]} ))${NC} (выход × порт): address = ${CASCADE_ENTRY}, sni = домен выхода,"
