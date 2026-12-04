@@ -1461,6 +1461,10 @@ install_cascade_site() {
 setup_cascade_fallback() {
     local live="/etc/letsencrypt/live/${CASCADE_ENTRY}" users
 
+    # Сайт ставится в любом случае: если заглушку сейчас включить не выйдет, при следующем
+    # запуске он уже будет на месте и скачивать его заново не придётся
+    install_cascade_site
+
     CASCADE_FALLBACK="$CASCADE_FALLBACK_RESET"
     if ! grep -Eq "^[[:space:]]*include[[:space:]]+${CASCADE_FALLBACK_CONF%/*}/\*\.conf;" "$NGINX_CONF"; then
         log_warn "$NGINX_CONF не подключает ${CASCADE_FALLBACK_CONF%/*}/*.conf — заглушку не ставлю, неизвестный SNI будет сбрасываться"
@@ -1494,8 +1498,6 @@ setup_cascade_fallback() {
         rm -f "$CASCADE_FALLBACK_CONF"
         return 0
     fi
-
-    install_cascade_site
 
     log_info "Запись $CASCADE_FALLBACK_CONF (неизвестный SNI → сайт-заглушка)..."
     cat > "$CASCADE_FALLBACK_CONF" << EOF
