@@ -1136,6 +1136,37 @@ sync_cascade_udp_ufw() {
         done
 }
 
+# traffic-guard на входе: только список antiscanner (government_networks на российском
+# входе может задеть клиентов). По умолчанию — прежний выбор, при первой установке — да
+read_cascade_traffic_guard() {
+    local prev answer
+    prev=$(sed -n 's/^CASCADE_TRAFFIC_GUARD=//p' "$CASCADE_ENV_FILE" 2>/dev/null || true)
+    CASCADE_TRAFFIC_GUARD_PREV="${prev:-0}"
+    if [[ "${prev:-1}" == 1 ]]; then
+        read -rp "Блокировать известные сканеры (traffic-guard, список antiscanner)? [Y/n]: " answer
+        [[ "$answer" == [Nn]* ]] && CASCADE_TRAFFIC_GUARD=0 || CASCADE_TRAFFIC_GUARD=1
+    else
+        read -rp "Блокировать известные сканеры (traffic-guard, список antiscanner)? [y/N]: " answer
+        [[ "$answer" == [Yy]* ]] && CASCADE_TRAFFIC_GUARD=1 || CASCADE_TRAFFIC_GUARD=0
+    fi
+}
+
+# Включает или снимает traffic-guard. Снимает, только если его ставил пункт 8
+setup_cascade_traffic_guard() {
+    if [[ "$CASCADE_TRAFFIC_GUARD" == 1 ]]; then
+        if ! command -v traffic-guard >/dev/null; then
+            log_info "Установка traffic-guard..."
+            curl -fsSL "$TRAFFIC_GUARD_INSTALL_URL" | bash || { log_warn "traffic-guard не установился — сканеры не блокируются"; return 0; }
+        fi
+        log_info "traffic-guard: список antiscanner..."
+        traffic-guard full -u "$TRAFFIC_GUARD_ANTISCANNER_LIST" \
+            || log_warn "traffic-guard завершился с ошибкой — сканеры могут не блокироваться"
+    elif [[ "$CASCADE_TRAFFIC_GUARD_PREV" == 1 ]] && command -v traffic-guard >/dev/null; then
+        log_info "traffic-guard: снимаю блокировку сканеров..."
+        traffic-guard uninstall --yes || log_warn "traffic-guard uninstall завершился с ошибкой"
+    fi
+}
+
 # Порт должен быть свободен или занят самим nginx (повторный запуск)
 check_cascade_ports() {
     local port users
@@ -1180,6 +1211,8 @@ CASCADE_STATE_FILE="${CASCADE_STATE_FILE}"
 CASCADE_UDP_MAP="${CASCADE_UDP_MAP:-}"
 # Куда уходит неизвестный SNI: заглушка или ${CASCADE_FALLBACK_RESET} (сброс соединения)
 CASCADE_FALLBACK="${CASCADE_FALLBACK:-$CASCADE_FALLBACK_RESET}"
+# Блокировка известных сканеров traffic-guard (список antiscanner): 1 — включена
+CASCADE_TRAFFIC_GUARD=${CASCADE_TRAFFIC_GUARD:-0}
 EOF
 
     # Скрипт перезаписывается при каждом запуске пункта 8 (переход на новую версию);
@@ -1789,6 +1822,7 @@ setup_cascade() {
     install_deps
     require_cf_auth
     read_cascade_exits
+    read_cascade_traffic_guard
     check_cascade_ports
     prepare_cascade_site
 
@@ -1854,6 +1888,7 @@ setup_cascade() {
         log_info "Включение ufw..."
         ufw --force enable
     fi
+    setup_cascade_traffic_guard
     tune_conntrack "$CASCADE_CONNTRACK_MAX"
     setup_cascade_sysctl
 
@@ -1873,6 +1908,11 @@ setup_cascade() {
         echo -e "  Чужой SNI: ${YELLOW}сайт-заглушка ($(cat "$CASCADE_SITE_TEMPLATE_FILE" 2>/dev/null)) с сертификатом ${CASCADE_ENTRY}${NC}"
     else
         echo -e "  Чужой SNI: ${YELLOW}сброс соединения${NC}"
+    fi
+    if [[ "$CASCADE_TRAFFIC_GUARD" == 1 ]]; then
+        echo -e "  Сканеры:   ${YELLOW}traffic-guard (antiscanner), статистика: tail -f /var/log/iptables-scanners-aggregate.csv${NC}"
+    else
+        echo -e "  Сканеры:   ${YELLOW}traffic-guard выключен${NC}"
     fi
     echo -e "  Журнал:    ${YELLOW}tail -f ${CASCADE_LOG}${NC}"
     echo -e "  IP выходов: ${YELLOW}обновляются раз в минуту, журнал: journalctl -u ${CASCADE_REFRESH_UNIT}${NC}"
