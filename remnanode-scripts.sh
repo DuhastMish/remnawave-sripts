@@ -581,13 +581,15 @@ ufw_allow_ssh() {
     done
 }
 
-# Удаляет все разрешающие правила ufw для порта и протокола (вида "PORT" и "PORT/proto",
-# от любых адресов, v4 и v6), с конца списка, чтобы номера правил не съезжали
+# Удаляет правила ufw для порта и протокола (вида "PORT" и "PORT/proto", v4 и v6): все или,
+# с третьим аргументом Anywhere, только открытые для всех. С конца списка, чтобы номера не съезжали
 ufw_delete_port_rules() {
-    local port=$1 proto=${2:-tcp} num
+    local port=$1 proto=${2:-tcp} from=${3:-} num re
 
+    re="^\[ *([0-9]+)\] ${port}(\/${proto})?( \(v6\))? "
+    [[ "$from" == Anywhere ]] && re+=" *ALLOW IN +Anywhere( \(v6\))?( |$)"
     ufw status numbered 2>/dev/null \
-        | sed -nE "s/^\[ *([0-9]+)\] ${port}(\/${proto})?( \(v6\))? .*/\1/p" \
+        | sed -nE "s/${re}.*/\1/p" \
         | sort -rn | while read -r num; do
             log_info "UFW: удаляю старое правило #${num} для ${port}/${proto}"
             ufw --force delete "$num" >/dev/null
@@ -631,19 +633,21 @@ remove_minute_timer() {
 }
 
 # ─── Выход каскада: порты только для входов ───────────────────────────────────
-# Спрашивает домены входов (пункт 8). Пусто — оставить как было, «-» — открыть порты для всех.
-# Каждый домен должен резолвиться уже сейчас: иначе после закрытия портов вход не достучится
+# Спрашивает домены или IP входов (пункт 8). Пусто — оставить как было, «-» — открыть порты для всех.
+# Домен должен резолвиться уже сейчас: иначе после закрытия портов вход не достучится.
+# IP нужен для старых входов: на них долго приходят клиенты из кэша DNS провайдеров
 read_exit_entries() {
     local saved="" input d res ips
 
     [[ -f "$EXIT_ENTRIES_FILE" ]] && saved=$(tr '\n' ' ' < "$EXIT_ENTRIES_FILE" | sed 's/ *$//')
     echo "Выход каскада: порты ${UFW_OPEN_PORTS[*]} можно открыть только для входов (пункт 8)."
+    echo "Старые входы указывайте IP: на них ещё долго приходят клиенты из кэша DNS провайдеров."
     echo "Прямые клиенты к этой ноде тогда подключаться не смогут."
     if [[ -n "$saved" ]]; then
-        read -rp "Домены входов через запятую (пусто — оставить [$saved], «-» — открыть для всех): " input
+        read -rp "Домены или IP входов через запятую (пусто — оставить [$saved], «-» — открыть для всех): " input
         input="${input:-$saved}"
     else
-        read -rp "Домены входов через запятую (пусто — открыть для всех): " input
+        read -rp "Домены или IP входов через запятую (пусто — открыть для всех): " input
     fi
 
     EXIT_ENTRIES=()
@@ -654,7 +658,12 @@ read_exit_entries() {
         apt install -y -q dnsutils
     fi
     for d in $(tr ',;' '  ' <<< "$input" | tr '[:upper:]' '[:lower:]' | tr ' ' '\n' | awk 'NF && !seen[$0]++'); do
-        [[ "$d" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] || log_error "Некорректный домен: $d"
+        if [[ "$d" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+            log_info "Вход $d (IP)"
+            EXIT_ENTRIES+=("$d")
+            continue
+        fi
+        [[ "$d" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] || log_error "Некорректный домен или IP: $d"
         read -r res ips <<< "$(cascade_lookup "$d")"
         [[ "$res" == ok ]] || log_error "$d не резолвится (${res}) — порты закрывать нельзя, вход останется без доступа"
         log_info "Вход $d → ${ips% }"
@@ -674,7 +683,8 @@ EOF
     cat > "$EXIT_UFW_BIN" << 'EOF'
 #!/bin/bash
 # Сгенерировано remnanode-scripts.sh (пункт 5). Держит порты xray открытыми только для IP входов каскада.
-# Раз в минуту резолвит домены входов; при сбое DNS или пропаже A-записи оставляет прежние адреса.
+# Раз в минуту резолвит домены входов (IP из списка берутся как есть); при сбое DNS или пропаже
+# A-записи оставляет прежние адреса.
 # Журнал: journalctl -u cascade-exit-ufw
 set -u
 source /etc/cascade-exit.env
@@ -686,6 +696,11 @@ fi
 want=" " state=""
 
 for d in $(cat "$EXIT_ENTRIES_FILE"); do
+    if [[ "$d" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+        state+="$d $d"$'\n'
+        want+="$d "
+        continue
+    fi
     out=$(dig +time=2 +tries=2 +noall +comments +answer "$d" A 2>/dev/null)
     status=$(grep -oP 'status: \K\w+' <<< "$out" | head -1)
     ips=$(awk '$4 == "A" { print $5 }' <<< "$out" | sort -u -V | tr '\n' ' ')
@@ -727,29 +742,34 @@ EOF
 }
 
 # Порты UFW_OPEN_PORTS: только для входов (EXIT_ENTRIES) или для всех.
-# Старые правила этих портов удаляются целиком; живые соединения не рвутся — их пропускает conntrack
+# Сначала открывается новое, потом закрывается старое: порты ни на секунду не закрыты для входа
+# (удаление правил по одному занимает десятки секунд, в это время новые подключения отбрасывались бы)
 setup_exit_ports() {
-    local spec
-
-    for spec in "${UFW_OPEN_PORTS[@]}"; do
-        ufw_delete_port_rules "${spec%/*}" "${spec#*/}"
-    done
+    local spec num
 
     if (( ${#EXIT_ENTRIES[@]} == 0 )); then
-        remove_minute_timer "$EXIT_UFW_UNIT"
-        rm -f "$EXIT_ENTRIES_FILE" "$EXIT_ENTRIES_STATE" "$EXIT_ENV_FILE" "$EXIT_UFW_BIN"
         for spec in "${UFW_OPEN_PORTS[@]}"; do
             log_info "UFW: открываю ${spec} для всех"
             ufw allow "$spec" >/dev/null
         done
+        remove_minute_timer "$EXIT_UFW_UNIT"
+        rm -f "$EXIT_ENTRIES_FILE" "$EXIT_ENTRIES_STATE" "$EXIT_ENV_FILE" "$EXIT_UFW_BIN"
+        ufw status numbered 2>/dev/null \
+            | sed -nE 's/^\[ *([0-9]+)\] .*# cascade-entry[[:space:]]*$/\1/p' \
+            | sort -rn | while read -r num; do
+                ufw --force delete "$num" >/dev/null
+            done
         return 0
     fi
 
     printf '%s\n' "${EXIT_ENTRIES[@]}" > "$EXIT_ENTRIES_FILE"
     rm -f "$EXIT_ENTRIES_STATE"
     install_exit_ufw_sync
-    log_info "UFW: открываю ${UFW_OPEN_PORTS[*]} только для входов: ${EXIT_ENTRIES[*]}"
-    "$EXIT_UFW_BIN" || log_error "Не удалось открыть порты для входов — проверьте: journalctl -u ${EXIT_UFW_UNIT}"
+    log_info "UFW: открываю ${UFW_OPEN_PORTS[*]} для входов: ${EXIT_ENTRIES[*]}"
+    "$EXIT_UFW_BIN" || log_error "Не удалось открыть порты для входов — правила «для всех» не трогаю"
+    for spec in "${UFW_OPEN_PORTS[@]}"; do
+        ufw_delete_port_rules "${spec%/*}" "${spec#*/}" Anywhere
+    done
     install_minute_timer "$EXIT_UFW_UNIT" "$EXIT_UFW_BIN" "Порты выхода каскада только для IP входов"
 }
 
